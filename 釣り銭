@@ -1,0 +1,360 @@
+```react
+import React, { useState, useRef } from 'react';
+import { Camera, RefreshCw, ChevronLeft, Check, AlertCircle } from 'lucide-react';
+
+const DENOMINATIONS = [
+  { value: 5000, target: 35, label: '5000' },
+  { value: 1000, target: 130, label: '1000' },
+  { value: 500, target: 50, label: '500' },
+  { value: 100, target: 100, label: '100' },
+  { value: 50, target: 50, label: '50' },
+  { value: 10, target: 100, label: '10' },
+  { value: 5, target: 50, label: '5' },
+  { value: 1, target: 100, label: '1' },
+];
+
+export default function App() {
+  const [view, setView] = useState('input');
+  const [budget, setBudget] = useState('');
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  
+  const getInitialRegState = () => ({
+    5000: '', 1000: '', 500: '', 100: '', 50: '', 10: '', 5: '', 1: ''
+  });
+  
+  const [reg1, setReg1] = useState(getInitialRegState());
+  const [reg2, setReg2] = useState(getInitialRegState());
+  const [result, setResult] = useState(null);
+  const fileInputRef = useRef(null);
+
+  const handleRegChange = (regNum, coinValue, val) => {
+    const numStr = val.replace(/[^0-9]/g, '');
+    if (regNum === 1) setReg1(prev => ({ ...prev, [coinValue]: numStr }));
+    else setReg2(prev => ({ ...prev, [coinValue]: numStr }));
+  };
+
+  const clearInputs = () => {
+    if (window.confirm('ALL CLEAR?')) {
+      setBudget('');
+      setReg1(getInitialRegState());
+      setReg2(getInitialRegState());
+    }
+  };
+
+  const analyzeImage = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    setIsAnalyzing(true);
+    try {
+      const reader = new FileReader();
+      reader.onloadend = async () => {
+        const base64Data = reader.result.split(',')[1];
+        const apiKey = ""; // APIキーは実行環境から自動提供されます
+        
+        // Gemini API呼び出し (リトライ付き)
+        let response;
+        let retries = 3;
+        while (retries > 0) {
+          response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{
+                role: "user",
+                parts: [
+                  { text: "この画像はPOSレジの画面です。表の中の「1」列(レジ1)と「2」列(レジ2)の数値を読み取ってください。キーは金種の数値（例: '5000', '1000'）、値は { reg1: number, reg2: number } のJSONで出力してください。10000円と2000円は無視してください。" },
+                  { inlineData: { mimeType: file.type, data: base64Data } }
+                ]
+              }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: "OBJECT",
+                  properties: {
+                    "5000": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "1000": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "500": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "100": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "50": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "10": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "5": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } },
+                    "1": { type: "OBJECT", properties: { reg1: { type: "INTEGER" }, reg2: { type: "INTEGER" } } }
+                  }
+                }
+              }
+            })
+          });
+          if (response.ok) break;
+          retries--;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+
+        if (!response.ok) throw new Error('API Error');
+        
+        const data = await response.json();
+        const resultText = data.candidates[0].content.parts[0].text;
+        const parsed = JSON.parse(resultText);
+
+        const newReg1 = { ...reg1 };
+        const newReg2 = { ...reg2 };
+        Object.keys(parsed).forEach(key => {
+          if (newReg1[key] !== undefined && parsed[key]) {
+            newReg1[key] = (parsed[key].reg1 || 0).toString();
+            newReg2[key] = (parsed[key].reg2 || 0).toString();
+          }
+        });
+        
+        setReg1(newReg1);
+        setReg2(newReg2);
+        setIsAnalyzing(false);
+      };
+      reader.readAsDataURL(file);
+    } catch (error) {
+      console.error(error);
+      alert('読取エラー。手入力してください。');
+      setIsAnalyzing(false);
+    }
+    // Reset file input
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const calculate = () => {
+    const parsedBudget = parseInt(budget, 10) || 0;
+    
+    let overall = DENOMINATIONS.map(coin => {
+      const v = coin.value;
+      const current1 = parseInt(reg1[v], 10) || 0;
+      const current2 = parseInt(reg2[v], 10) || 0;
+      return {
+        value: v,
+        label: coin.label,
+        current1,
+        current2,
+        totalCurrent: current1 + current2,
+        target1: coin.target,
+        target2: coin.target,
+        totalTarget: coin.target * 2,
+        addTotal: 0,
+        add1: 0,
+        add2: 0,
+      };
+    });
+
+    let remainingBudget = parsedBudget;
+
+    // 予算を1円残らず使い切るループ
+    while (remainingBudget > 0) {
+      let bestCoin = null;
+      let minFillRate = Infinity;
+
+      for (let i = 0; i < overall.length; i++) {
+        const coinInfo = overall[i];
+        if (coinInfo.value > remainingBudget) continue;
+
+        const fillRate = (coinInfo.totalCurrent + coinInfo.addTotal) / coinInfo.totalTarget;
+
+        if (fillRate < minFillRate) {
+          minFillRate = fillRate;
+          bestCoin = coinInfo;
+        } else if (fillRate === minFillRate) {
+          if (bestCoin && coinInfo.value < bestCoin.value) {
+              bestCoin = coinInfo;
+          }
+        }
+      }
+      if (!bestCoin) break;
+      bestCoin.addTotal += 1;
+      remainingBudget -= bestCoin.value;
+    }
+
+    // レジ1とレジ2への分配
+    overall.forEach(coinInfo => {
+      let toDistribute = coinInfo.addTotal;
+      while (toDistribute > 0) {
+        const rate1 = (coinInfo.current1 + coinInfo.add1) / coinInfo.target1;
+        const rate2 = (coinInfo.current2 + coinInfo.add2) / coinInfo.target2;
+
+        if (rate1 <= rate2) coinInfo.add1 += 1;
+        else coinInfo.add2 += 1;
+        
+        toDistribute -= 1;
+      }
+      // 補充後の枚数を計算
+      coinInfo.after1 = coinInfo.current1 + coinInfo.add1;
+      coinInfo.after2 = coinInfo.current2 + coinInfo.add2;
+    });
+
+    setResult({
+      distribution: overall,
+      usedBudget: parsedBudget - remainingBudget,
+      remainingBudget
+    });
+    
+    setView('result');
+    window.scrollTo(0, 0);
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-300 font-mono text-sm selection:bg-zinc-700 pb-20">
+      
+      {/* Header */}
+      <header className="sticky top-0 z-10 bg-zinc-950/80 backdrop-blur border-b border-zinc-800 p-3 flex justify-between items-center">
+        <div className="flex items-center gap-3">
+          {view === 'result' && (
+            <button onClick={() => setView('input')} className="p-1 hover:text-white transition">
+              <ChevronLeft size={20} />
+            </button>
+          )}
+          <span className="font-bold text-zinc-100 tracking-wider">CASH_OPT</span>
+        </div>
+        {view === 'input' && (
+          <button onClick={clearInputs} className="text-zinc-500 hover:text-zinc-300 transition p-1">
+            <RefreshCw size={16} />
+          </button>
+        )}
+      </header>
+
+      {/* Input View */}
+      {view === 'input' && (
+        <main className="p-3 max-w-lg mx-auto space-y-4">
+          
+          {/* Budget Input */}
+          <div className="bg-zinc-900 border border-zinc-800 p-3 rounded-sm">
+            <label className="block text-xs text-zinc-500 mb-1 tracking-widest">BUDGET [¥]</label>
+            <input 
+              type="number" 
+              inputMode="numeric" 
+              className="w-full bg-zinc-950 text-zinc-100 text-xl p-2 border border-zinc-700 rounded-sm focus:border-zinc-400 focus:outline-none transition" 
+              value={budget} 
+              onChange={(e) => setBudget(e.target.value.replace(/[^0-9]/g, ''))} 
+              placeholder="0" 
+            />
+          </div>
+
+          {/* OCR Action */}
+          <div className="flex gap-2">
+            <label className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 py-3 px-4 rounded-sm flex items-center justify-center gap-2 cursor-pointer transition">
+              {isAnalyzing ? (
+                <RefreshCw size={18} className="animate-spin text-zinc-400" />
+              ) : (
+                <Camera size={18} />
+              )}
+              <span className="font-bold text-xs tracking-widest">{isAnalyzing ? 'ANALYZING...' : 'PHOTO SCAN'}</span>
+              <input 
+                type="file" 
+                accept="image/*" 
+                capture="environment"
+                className="hidden" 
+                onChange={analyzeImage} 
+                ref={fileInputRef}
+                disabled={isAnalyzing}
+              />
+            </label>
+          </div>
+
+          {/* Current State Grid */}
+          <div className="bg-zinc-900 border border-zinc-800 rounded-sm overflow-hidden">
+            <div className="flex text-xs text-zinc-500 border-b border-zinc-800 bg-zinc-950 p-2 tracking-widest">
+              <div className="w-16">COIN</div>
+              <div className="flex-1 text-center">REG 1</div>
+              <div className="flex-1 text-center">REG 2</div>
+            </div>
+            
+            <div className="divide-y divide-zinc-800">
+              {DENOMINATIONS.map(coin => (
+                <div key={coin.value} className="flex items-center p-2">
+                  <div className="w-16 font-bold text-zinc-400">{coin.label}</div>
+                  <div className="flex-1 px-1">
+                    <input 
+                      type="number" 
+                      inputMode="numeric" 
+                      className="w-full bg-zinc-950 text-center text-zinc-100 p-2 border border-zinc-700 rounded-sm focus:border-zinc-400 focus:outline-none" 
+                      value={reg1[coin.value]} 
+                      onChange={(e) => handleRegChange(1, coin.value, e.target.value)} 
+                    />
+                  </div>
+                  <div className="flex-1 px-1">
+                    <input 
+                      type="number" 
+                      inputMode="numeric" 
+                      className="w-full bg-zinc-950 text-center text-zinc-100 p-2 border border-zinc-700 rounded-sm focus:border-zinc-400 focus:outline-none" 
+                      value={reg2[coin.value]} 
+                      onChange={(e) => handleRegChange(2, coin.value, e.target.value)} 
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Exec Button (Fixed Bottom) */}
+          <div className="fixed bottom-0 left-0 right-0 p-3 bg-zinc-950/90 backdrop-blur border-t border-zinc-800">
+            <button 
+              className="w-full max-w-lg mx-auto bg-zinc-100 text-zinc-950 font-bold text-sm tracking-widest py-4 rounded-sm flex justify-center items-center gap-2 active:bg-zinc-300 transition disabled:opacity-50"
+              onClick={calculate}
+              disabled={!budget || isAnalyzing}
+            >
+              <Check size={18} />
+              EXECUTE PLAN
+            </button>
+          </div>
+        </main>
+      )}
+
+      {/* Result View */}
+      {view === 'result' && result && (
+        <main className="p-3 max-w-lg mx-auto space-y-4">
+          
+          <div className="bg-zinc-900 border border-zinc-800 p-4 rounded-sm">
+            <div className="text-xs text-zinc-500 tracking-widest mb-1">TOTAL DEPOSIT</div>
+            <div className="text-3xl font-bold text-white mb-2">¥ {result.usedBudget.toLocaleString()}</div>
+            {result.remainingBudget > 0 && (
+              <div className="flex items-center gap-1 text-xs text-red-400 bg-red-950/30 p-2 border border-red-900/50 rounded-sm">
+                <AlertCircle size={14} />
+                ERR: ¥{result.remainingBudget.toLocaleString()} LEFT (COULD NOT DIVIDE)
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs text-zinc-500 tracking-widest px-1">DISTRIBUTION / [AFTER]</div>
+            
+            {result.distribution.filter(d => d.addTotal > 0).map(coin => (
+              <div key={coin.value} className="bg-zinc-900 border border-zinc-800 p-3 rounded-sm flex flex-col gap-2">
+                
+                <div className="flex justify-between items-end border-b border-zinc-800 pb-2">
+                  <span className="text-lg font-bold text-zinc-100">¥ {coin.label}</span>
+                  <span className="text-xs text-zinc-400">TOTAL: <span className="text-white font-bold text-sm">+{coin.addTotal}</span></span>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="bg-zinc-950 p-2 border border-zinc-800 rounded-sm">
+                    <div className="text-[10px] text-zinc-500 mb-1">REG 1</div>
+                    <div className="text-lg font-bold text-white">+{coin.add1}</div>
+                    <div className="text-xs text-zinc-500 mt-1">[{coin.after1}]</div>
+                  </div>
+                  <div className="bg-zinc-950 p-2 border border-zinc-800 rounded-sm">
+                    <div className="text-[10px] text-zinc-500 mb-1">REG 2</div>
+                    <div className="text-lg font-bold text-white">+{coin.add2}</div>
+                    <div className="text-xs text-zinc-500 mt-1">[{coin.after2}]</div>
+                  </div>
+                </div>
+
+              </div>
+            ))}
+
+            {result.distribution.filter(d => d.addTotal > 0).length === 0 && (
+              <div className="p-8 text-center border border-zinc-800 rounded-sm text-zinc-600">
+                NO ACTIONS REQUIRED
+              </div>
+            )}
+          </div>
+        </main>
+      )}
+    </div>
+  );
+}
+
+
+```
